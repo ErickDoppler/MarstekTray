@@ -2,6 +2,10 @@
 
 Windows tray monitor for Marstek Venus power stations (C/D/E/A, E mini).
 
+![Marstek Tray panel: Venus E 3.0 at 72 %, charging 1.12 kW from the power line while 311 W goes out of the backup socket; full in 1 h 15 min. The tray icon shows 72.](docs/screenshot.png)
+
+**[Download the latest release](https://github.com/ErickDoppler/MarstekTray/releases/latest)**: a single `MarstekTray.exe`, no installer.
+
 It shows the power drawn from the power line, the inverter output and the battery charge. It can connect two ways; pick one under **Connection** in the tray menu:
 
 - **Wi-Fi**: the official **Marstek Device Local API** (Rev 3.1.2), JSON-RPC over UDP on your LAN.
@@ -33,7 +37,9 @@ Over Bluetooth the device reports one AC power value. When it is negative, the a
 ## Use
 - The tray icon shows the SOC number. The fill colour is green when charging, amber when discharging, blue when idle and red below 15 %. `?` means no data yet; `!` means the device has gone offline.
 - Hover over the icon for a summary. Left-click for the full panel.
-- Right-click for the menu: refresh, Connection (Wi-Fi or Bluetooth), Device (find devices / set IP by hand), update interval, flip power direction, start with Windows.
+- The panel shows power drawn from the line, power out (split into house wiring and the backup socket), battery charge/discharge power, energy stored and temperature.
+- While charging it estimates **Full in**; while discharging, **Down to 12% in**, with the clock time. The estimate assumes the current battery power holds, and charging slows near full, so "Full in" tends to come out a little early.
+- Right-click for the menu: refresh, Connection (Wi-Fi or Bluetooth), Device (find devices / set IP by hand), update interval, flip power direction, start with Windows, and **Copy diagnostics** (decoded values plus raw Bluetooth replies, for bug reports).
 - On first start the app searches the network. If exactly one device answers, it is selected automatically.
 
 Settings are stored in `%APPDATA%\MarstekTray\settings.ini`.
