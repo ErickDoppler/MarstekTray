@@ -2,22 +2,43 @@
 
 Windows tray monitor for Marstek Venus power stations (C/D/E/A, E mini).
 
-It shows the power drawn from the power line, the inverter output and the battery charge. Data comes from the **Marstek Device Local API** (Rev 3.1.2), which is JSON-RPC over **UDP on the LAN**. The API does not use Bluetooth.
+It shows the power drawn from the power line, the inverter output and the battery charge. It can connect two ways; pick one under **Connection** in the tray menu:
+
+- **Wi-Fi**: the official **Marstek Device Local API** (Rev 3.1.2), JSON-RPC over UDP on your LAN.
+- **Bluetooth**: the station's Bluetooth LE link, no pairing needed. Marstek does not publish this protocol. The app uses the reverse-engineered layout from [tomquist/hmjs](https://github.com/tomquist/hmjs) (`docs/bluetooth-protocol.md`) and sends only read-only queries (`0x03` status, `0x14` battery).
 
 ## Device setup (once)
+**Wi-Fi**
 1. In the Marstek app, connect the device to Wi-Fi or Ethernet.
 2. In the app, enable the Local API and note the UDP port (default 30000).
 3. Optional: give the device a fixed IP in your router.
 
+**Bluetooth**
+1. The PC needs Bluetooth LE (Windows 10 or later) and must be in range of the station.
+2. Close the Marstek app on your phone, or move it out of range. The station may accept only one Bluetooth connection at a time.
+3. In the tray menu choose **Connection → Bluetooth**. The app scans for 8 seconds and picks the station by itself if it finds exactly one (names `MST_ACCP_…`, `MST_VNSE3_…`).
+
+The app connects once per update and disconnects again, so the phone app can still get in between updates.
+
+Bluetooth support by model:
+| Model | Bluetooth name | Data |
+|---|---|---|
+| Venus C / E (v1/v2) | `MST_ACCP_…` | charge, AC power, energy stored, battery power (from pack voltage × current), temperature |
+| Venus E 3.0 | `MST_VNSE3_…` | the same, with battery power reported by the device |
+| Venus A / D | `MST_VNSA_…`, `MST_VNSD_…` | as Venus E 3.0; solar not yet shown over Bluetooth |
+| Venus E Mini | `MARS_VNSEM_…` | not supported yet, use Wi-Fi |
+
+Over Bluetooth the device reports one AC power value. When it is negative, the app shows it as **Power line in**; when positive, as **Inverter out**. The backup socket and the operating mode are not available over Bluetooth.
+
 ## Use
 - The tray icon shows the SOC number. The fill colour is green when charging, amber when discharging, blue when idle and red below 15 %. `?` means no data yet; `!` means the device has gone offline.
 - Hover over the icon for a summary. Left-click for the full panel.
-- Right-click for the menu: refresh, Device (find devices on the network / set IP by hand), update interval, flip power direction, start with Windows.
+- Right-click for the menu: refresh, Connection (Wi-Fi or Bluetooth), Device (find devices / set IP by hand), update interval, flip power direction, start with Windows.
 - On first start the app searches the network. If exactly one device answers, it is selected automatically.
 
 Settings are stored in `%APPDATA%\MarstekTray\settings.ini`.
 
-## Values
+## Values (Wi-Fi)
 | Panel row | Source |
 |---|---|
 | Power line in | `ES.GetStatus.ongrid_power` when it is positive (import) |

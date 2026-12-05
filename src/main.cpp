@@ -25,6 +25,9 @@
 #include <thread>
 #include <vector>
 
+#include <roapi.h>
+
+#include "ble.h"
 #include "json.h"
 
 #ifndef SIO_UDP_CONNRESET
@@ -50,6 +53,8 @@ enum : UINT {
     ID_FLIP,
     ID_AUTOSTART,
     ID_EXIT,
+    ID_LINK_WIFI,
+    ID_LINK_BLE,
     ID_INTERVAL_BASE = 200,   // + seconds index
     ID_DEVICE_BASE = 300,     // + index into found list
 };
@@ -57,9 +62,14 @@ enum : UINT {
 static const int kIntervals[] = {30, 60, 120, 300};
 
 // ---------------------------------------------------------------- data
+enum class Link { Wifi = 0, Ble = 1 };
+
 struct Settings {
+    Link link = Link::Wifi;
     std::string ip;       // device IPv4, empty = not configured
     int port = 30000;
+    uint64_t bleAddr = 0; // 0 = not configured
+    std::string bleName;  // e.g. MST_ACCP_1a2b
     int intervalSec = 60;
     bool flipSigns = false;
 };
@@ -80,6 +90,7 @@ struct Snapshot {
     bool hasPv = false;      double pv = 0;
     bool hasTemp = false;    double temp = 0;
     bool hasRated = false;   double ratedWh = 0;
+    bool hasRemain = false;  double remainWh = 0;  // reported directly (Bluetooth)
     bool hasCt = false;      double ctTotal = 0;
     std::string mode;
 
@@ -87,8 +98,11 @@ struct Snapshot {
 };
 
 struct Found {
-    std::string ip, device, mac;
+    bool ble = false;
+    std::string ip, device, mac;  // Wi-Fi: ip; Bluetooth: device = advertised name
+    uint64_t addr = 0;            // Bluetooth address
     int fw = 0;
+    int rssi = 0;
 };
 
 static std::mutex g_mx;
@@ -153,6 +167,11 @@ static void loadSettings() {
     g_set.port = GetPrivateProfileIntW(L"device", L"port", 30000, g_iniPath.c_str());
     g_set.intervalSec = GetPrivateProfileIntW(L"app", L"interval", 60, g_iniPath.c_str());
     g_set.flipSigns = GetPrivateProfileIntW(L"app", L"flip_signs", 0, g_iniPath.c_str()) != 0;
+    g_set.link = GetPrivateProfileIntW(L"app", L"link", 0, g_iniPath.c_str()) == 1 ? Link::Ble : Link::Wifi;
+    GetPrivateProfileStringW(L"bluetooth", L"address", L"", buf, 128, g_iniPath.c_str());
+    if (!bleAddrFromString(w2u(buf), g_set.bleAddr)) g_set.bleAddr = 0;
+    GetPrivateProfileStringW(L"bluetooth", L"name", L"", buf, 128, g_iniPath.c_str());
+    g_set.bleName = w2u(buf);
     if (g_set.port <= 0 || g_set.port > 65535) g_set.port = 30000;
     if (g_set.intervalSec < 10) g_set.intervalSec = 60;
 }
@@ -165,6 +184,9 @@ static void saveSettings() {
     put(L"device", L"port", std::to_wstring(s.port));
     put(L"app", L"interval", std::to_wstring(s.intervalSec));
     put(L"app", L"flip_signs", s.flipSigns ? L"1" : L"0");
+    put(L"app", L"link", s.link == Link::Ble ? L"1" : L"0");
+    put(L"bluetooth", L"address", s.bleAddr ? u2w(bleAddrToString(s.bleAddr)) : L"");
+    put(L"bluetooth", L"name", u2w(s.bleName));
 }
 
 static bool autostartEnabled() {
@@ -445,50 +467,185 @@ static void discover(Udp& u, int port) {
     g_found = found;
 }
 
+// ---------------------------------------------------------------- Bluetooth
+// Field layout from tomquist/hmjs docs/bluetooth-protocol.md (mapped against
+// the real firmware in an emulator). Offsets are into the reply payload.
+static std::string g_scanError;
+
+static uint16_t rdU16(const std::vector<uint8_t>& p, size_t o) {
+    return o + 1 < p.size() ? uint16_t(p[o] | (p[o + 1] << 8)) : 0;
+}
+static int16_t rdI16(const std::vector<uint8_t>& p, size_t o) { return int16_t(rdU16(p, o)); }
+
+enum class BleFamily { Unknown, Venus, Venus3, Venus3Pv, Mini };
+static BleFamily bleFamily(const std::string& n) {
+    if (n.find("VNSEM") != std::string::npos) return BleFamily::Mini;
+    if (n.find("VNSA") != std::string::npos || n.find("VNSD") != std::string::npos) return BleFamily::Venus3Pv;
+    if (n.find("VNSE3") != std::string::npos) return BleFamily::Venus3;
+    if (n.find("ACCP") != std::string::npos) return BleFamily::Venus;
+    return BleFamily::Unknown;
+}
+static std::string familyLabel(BleFamily f, const std::string& name) {
+    switch (f) {
+        case BleFamily::Venus: return "Venus C/E";
+        case BleFamily::Venus3: return "Venus E 3.0";
+        case BleFamily::Venus3Pv: return name.find("VNSA") != std::string::npos ? "Venus A" : "Venus D";
+        case BleFamily::Mini: return "Venus E Mini";
+        default: return name;
+    }
+}
+
+static void storeSnap(const Snapshot& s) {
+    std::lock_guard<std::mutex> l(g_mx);
+    g_snap = s;
+}
+
+static void blePoll(BleSession& b, const Settings& st) {
+    Snapshot s = snapCopy();
+    s.ip.clear();
+    s.mode.clear();
+    s.hasOngrid = s.hasOffgrid = s.hasBatP = s.hasPv = s.hasSoc = s.hasTemp = s.hasCt = s.hasRemain = false;
+    BleFamily fam = bleFamily(st.bleName);
+    s.device = familyLabel(fam, st.bleName);
+    if (fam == BleFamily::Mini || fam == BleFamily::Unknown) {
+        s.online = false;
+        s.error = "Bluetooth data for " + st.bleName + " is not supported yet. Use Wi-Fi.";
+        storeSnap(s);
+        return;
+    }
+
+    std::string err;
+    if (!b.connect(st.bleAddr, g_quitEvt, err)) {
+        s.online = false;
+        s.error = err;
+        storeSnap(s);
+        return;
+    }
+    std::vector<uint8_t> status, bms;
+    std::string e3, e14;
+    bool ok3 = b.query(0x03, status, 5000, e3);         // status block
+    bool ok14 = !sleepOrQuit(300) && b.query(0x14, bms, 5000, e14);  // battery (BMS)
+    b.close();
+
+    if (ok3 && status.size() >= 14) {
+        // AC power: positive = the inverter feeds the house.
+        s.hasOngrid = true;
+        s.ongrid = -double(rdI16(status, 2));  // + = drawn from the power line
+        s.hasRemain = true;
+        s.remainWh = rdU16(status, 9) * 10.0;
+        s.hasSoc = true;
+        s.soc = status[11];
+        s.fw = rdU16(status, 12);
+        size_t bo = 112 + (fam == BleFamily::Venus3Pv ? 28 : 0);
+        if (fam != BleFamily::Venus && status.size() >= bo + 2) {
+            s.hasBatP = true;
+            s.batP = rdI16(status, bo);  // negative = discharging
+        }
+    }
+    if (ok14 && bms.size() >= 48) {
+        double rated = rdU16(bms, 12);
+        if (rated >= 300) { s.hasRated = true; s.ratedWh = rated; }
+        double volts = rdU16(bms, 14) / 100.0, amps = rdI16(bms, 16) / 10.0;  // amps negative = discharging
+        if (!s.hasBatP && volts > 0) { s.hasBatP = true; s.batP = volts * amps; }
+        if (!s.hasSoc) { s.hasSoc = true; s.soc = rdU16(bms, 8); }
+        double tmax = -1e9;
+        for (int k = 0; k < 4; ++k) {
+            double t = rdI16(bms, 40 + 2 * k);
+            if (fam != BleFamily::Venus) t /= 10.0;  // Venus C/E reports whole degrees
+            if (t != 0 && t > -30 && t < 90) tmax = std::max(tmax, t);
+        }
+        if (tmax > -1e9) { s.hasTemp = true; s.temp = tmax; }
+    }
+    if (s.hasSoc && (s.soc < 0 || s.soc > 100)) s.hasSoc = false;
+    if (st.flipSigns) { s.ongrid = -s.ongrid; s.batP = -s.batP; }
+
+    bool any = ok3 || ok14;
+    s.online = any;
+    s.error = any ? std::string() : (e3.empty() ? e14 : e3);
+    if (any) { s.everOnline = true; GetLocalTime(&s.updated); }
+    storeSnap(s);
+}
+
+static void bleDiscover() {
+    std::vector<BleDeviceInfo> list;
+    std::string err;
+    bool ok = bleScan(8000, list, g_quitEvt, err);
+    std::vector<Found> found;
+    for (auto& d : list) {
+        Found f;
+        f.ble = true;
+        f.addr = d.addr;
+        f.device = d.name;
+        f.rssi = d.rssi;
+        found.push_back(f);
+    }
+    std::lock_guard<std::mutex> l(g_mx);
+    g_found = found;
+    g_scanError = ok ? std::string() : err;
+}
+
 static void worker() {
+    RoInitialize(RO_INIT_MULTITHREADED);
     Udp u;
+    BleSession ble;
     int cycle = 0;
     bool firstDiscovery = true;
+    Link lastLink = settingsCopy().link;
     for (;;) {
         Settings st = settingsCopy();
-        if (!u.open(st.port)) {
+        if (st.link != lastLink) { lastLink = st.link; firstDiscovery = true; cycle = 0; }
+        const bool wifi = st.link == Link::Wifi;
+        if (wifi && !u.open(st.port)) {
             { std::lock_guard<std::mutex> l(g_mx); g_snap.online = false; g_snap.error = "Cannot open UDP socket"; }
             PostMessageW(g_main, WM_APP_DATA, 0, 0);
-            if (sleepOrQuit(5000)) return;
+            if (sleepOrQuit(5000)) break;
             continue;
         }
-        bool wantDiscover = g_discoverReq.exchange(false) || (st.ip.empty() && firstDiscovery);
+        bool noDevice = wifi ? st.ip.empty() : st.bleAddr == 0;
+        bool wantDiscover = g_discoverReq.exchange(false) || (noDevice && firstDiscovery);
         if (wantDiscover) {
             firstDiscovery = false;
-            { std::lock_guard<std::mutex> l(g_mx); g_discovering = true; }
+            { std::lock_guard<std::mutex> l(g_mx); g_discovering = true; g_scanError.clear(); }
             PostMessageW(g_main, WM_APP_DATA, 0, 0);
-            discover(u, st.port);
+            if (wifi) discover(u, st.port);
+            else bleDiscover();
+            if (WaitForSingleObject(g_quitEvt, 0) == WAIT_OBJECT_0) break;
             bool autoPicked = false;
             {
                 std::lock_guard<std::mutex> l(g_mx);
                 g_discovering = false;
-                if (g_set.ip.empty() && g_found.size() == 1) {
-                    g_set.ip = g_found[0].ip;
-                    autoPicked = true;
+                if (g_found.size() == 1 && g_set.link == st.link) {
+                    if (wifi && g_set.ip.empty()) { g_set.ip = g_found[0].ip; autoPicked = true; }
+                    if (!wifi && g_set.bleAddr == 0) {
+                        g_set.bleAddr = g_found[0].addr;
+                        g_set.bleName = g_found[0].device;
+                        autoPicked = true;
+                    }
                 }
             }
             if (autoPicked) saveSettings();
             PostMessageW(g_main, WM_APP_DISCOVERED, autoPicked, 0);
             st = settingsCopy();
+            noDevice = wifi ? st.ip.empty() : st.bleAddr == 0;
         }
-        if (!st.ip.empty()) {
-            pollOnce(u, st, cycle++);
+        if (st.link != lastLink) continue;  // switched while scanning
+        if (!noDevice) {
+            if (wifi) pollOnce(u, st, cycle++);
+            else blePoll(ble, st);
         } else {
             std::lock_guard<std::mutex> l(g_mx);
             g_snap.online = false;
-            g_snap.error = "No device set. Use Find devices or Set device IP.";
+            g_snap.error = wifi ? "No device set. Use Find devices or Set device IP."
+                                : "No Bluetooth device set. Use Find devices.";
         }
         PostMessageW(g_main, WM_APP_DATA, 0, 0);
 
         HANDLE hs[2] = {g_quitEvt, g_wakeEvt};
         DWORD w = WaitForMultipleObjects(2, hs, FALSE, DWORD(st.intervalSec) * 1000);
-        if (w == WAIT_OBJECT_0) return;
+        if (w == WAIT_OBJECT_0) break;
     }
+    ble.close();
+    RoUninitialize();
 }
 
 // ---------------------------------------------------------------- presentation
@@ -588,7 +745,7 @@ static HICON makeIcon(const Snapshot& s) {
 }
 
 static std::wstring tooltip(const Snapshot& s, bool discovering) {
-    if (discovering) return L"Marstek: searching the network…";
+    if (discovering) return L"Marstek: searching for devices…";
     if (!s.online) return L"Marstek: " + (s.error.empty() ? std::wstring(L"offline") : u2w(s.error));
     std::wstring t = L"Battery ";
     t += s.hasSoc ? std::to_wstring(int(std::lround(s.soc))) + L"%" : L"?";
@@ -659,9 +816,14 @@ static std::vector<Row> popupRows(const Snapshot& s) {
         default: break;
     }
     rows.push_back({L"Battery", bat, batState(s) == BatState::Unknown ? dim : stateColor(s)});
-    if (s.hasSoc && s.hasRated) {
+    if ((s.hasRemain || s.hasSoc) && s.hasRated) {
+        double rem = s.hasRemain ? s.remainWh : s.ratedWh * s.soc / 100.0;
         wchar_t b[64];
-        swprintf(b, 64, L"%.2f of %.2f kWh", s.ratedWh * s.soc / 100000.0, s.ratedWh / 1000.0);
+        swprintf(b, 64, L"%.2f of %.2f kWh", rem / 1000.0, s.ratedWh / 1000.0);
+        rows.push_back({L"Energy stored", b, fg});
+    } else if (s.hasRemain) {
+        wchar_t b[64];
+        swprintf(b, 64, L"%.2f kWh", s.remainWh / 1000.0);
         rows.push_back({L"Energy stored", b, fg});
     }
     if (s.hasPv && (s.pv > 0 || s.device.find("VenusD") != std::string::npos || s.device.find("VenusA") != std::string::npos))
@@ -759,11 +921,13 @@ static void paintPopup(HWND hwnd, HDC hdcWin) {
     SelectObject(dc, fSmall);
     std::wstring foot;
     COLORREF fc = RGB(130, 135, 145);
-    if (disc) foot = L"Searching the network for devices…";
+    if (disc) foot = st.link == Link::Ble ? L"Scanning Bluetooth for devices…" : L"Searching the network for devices…";
     else if (!s.online) { foot = s.error.empty() ? L"Offline" : u2w(s.error); fc = RGB(230, 110, 100); }
     if (s.everOnline) {
-        wchar_t b[160];
-        swprintf(b, 160, L"%ls:%d · fw %d · updated %02d:%02d:%02d", u2w(st.ip).c_str(), st.port, s.fw,
+        wchar_t b[200];
+        std::wstring where = st.link == Link::Ble ? L"Bluetooth " + u2w(st.bleName)
+                                                  : u2w(st.ip) + L":" + std::to_wstring(st.port);
+        swprintf(b, 200, L"%ls · fw %d · updated %02d:%02d:%02d", where.c_str(), s.fw,
                  s.updated.wHour, s.updated.wMinute, s.updated.wSecond);
         foot = foot.empty() ? std::wstring(b) : foot + L"\n" + b;
     }
@@ -899,16 +1063,32 @@ static void showMenu() {
     AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh now");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
+    const bool bleLink = st.link == Link::Ble;
+    HMENU link = CreatePopupMenu();
+    AppendMenuW(link, MF_STRING | MF_USECHECKBITMAPS, ID_LINK_WIFI, L"Wi-Fi (Marstek Local API)");
+    AppendMenuW(link, MF_STRING, ID_LINK_BLE, L"Bluetooth");
+    CheckMenuRadioItem(link, ID_LINK_WIFI, ID_LINK_BLE, bleLink ? ID_LINK_BLE : ID_LINK_WIFI, MF_BYCOMMAND);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)link, L"Connection");
+
     HMENU dev = CreatePopupMenu();
     if (found.empty()) AppendMenuW(dev, MF_STRING | MF_GRAYED, 0, L"(none found yet)");
     for (size_t i = 0; i < found.size() && i < 50; ++i) {
-        wchar_t b[160];
-        swprintf(b, 160, L"%ls  %ls  (fw %d)", u2w(found[i].device).c_str(), u2w(found[i].ip).c_str(), found[i].fw);
-        AppendMenuW(dev, MF_STRING | (found[i].ip == st.ip ? MF_CHECKED : 0), ID_DEVICE_BASE + i, b);
+        wchar_t b[200];
+        bool cur;
+        if (found[i].ble) {
+            swprintf(b, 200, L"%ls  %ls  (%d dBm)", u2w(found[i].device).c_str(),
+                     u2w(bleAddrToString(found[i].addr)).c_str(), found[i].rssi);
+            cur = found[i].addr == st.bleAddr;
+        } else {
+            swprintf(b, 200, L"%ls  %ls  (fw %d)", u2w(found[i].device).c_str(), u2w(found[i].ip).c_str(), found[i].fw);
+            cur = found[i].ip == st.ip;
+        }
+        AppendMenuW(dev, MF_STRING | (cur ? MF_CHECKED : 0), ID_DEVICE_BASE + i, b);
     }
     AppendMenuW(dev, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(dev, MF_STRING | (disc ? MF_GRAYED : 0), ID_DISCOVER, disc ? L"Searching…" : L"Find devices on the network");
-    AppendMenuW(dev, MF_STRING, ID_SET_IP, L"Set device IP…");
+    const wchar_t* findLabel = disc ? L"Searching…" : (bleLink ? L"Find devices over Bluetooth" : L"Find devices on the network");
+    AppendMenuW(dev, MF_STRING | (disc ? MF_GRAYED : 0), ID_DISCOVER, findLabel);
+    if (!bleLink) AppendMenuW(dev, MF_STRING, ID_SET_IP, L"Set device IP…");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)dev, L"Device");
 
     HMENU iv = CreatePopupMenu();
@@ -946,12 +1126,29 @@ static void showMenu() {
         saveSettings();
         SetEvent(g_wakeEvt);
     } else if (cmd >= ID_DEVICE_BASE && cmd < ID_DEVICE_BASE + found.size()) {
+        const Found& f = found[cmd - ID_DEVICE_BASE];
         {
             std::lock_guard<std::mutex> l(g_mx);
-            if (g_set.ip != found[cmd - ID_DEVICE_BASE].ip) g_snap = Snapshot();
-            g_set.ip = found[cmd - ID_DEVICE_BASE].ip;
+            if (f.ble) {
+                if (g_set.bleAddr != f.addr) g_snap = Snapshot();
+                g_set.bleAddr = f.addr;
+                g_set.bleName = f.device;
+            } else {
+                if (g_set.ip != f.ip) g_snap = Snapshot();
+                g_set.ip = f.ip;
+            }
         }
         saveSettings();
+        SetEvent(g_wakeEvt);
+    } else if ((cmd == ID_LINK_WIFI || cmd == ID_LINK_BLE) && (cmd == ID_LINK_BLE) != bleLink) {
+        {
+            std::lock_guard<std::mutex> l(g_mx);
+            g_set.link = cmd == ID_LINK_BLE ? Link::Ble : Link::Wifi;
+            g_snap = Snapshot();
+            g_found.clear();
+        }
+        saveSettings();
+        updateTray(NIM_MODIFY);
         SetEvent(g_wakeEvt);
     }
 }
@@ -972,7 +1169,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             size_t n;
             { std::lock_guard<std::mutex> lk(g_mx); n = g_found.size(); }
             Settings st = settingsCopy();
-            if (w) balloon(kAppName, L"Found your device at " + u2w(st.ip) + L". Monitoring started.");
+            std::string scanErr;
+            { std::lock_guard<std::mutex> lk(g_mx); scanErr = g_scanError; }
+            const bool bt = st.link == Link::Ble;
+            if (w) balloon(kAppName, L"Found " + (bt ? u2w(st.bleName) : L"your device at " + u2w(st.ip)) + L". Monitoring started.");
+            else if (!scanErr.empty() && bt) balloon(kAppName, u2w(scanErr));
+            else if (n == 0 && bt) balloon(kAppName, L"No Marstek device found over Bluetooth. Is it in range, and is the Marstek app on your phone disconnected?");
             else if (n == 0) balloon(kAppName, L"No Marstek device answered. Check that the Local API is enabled in the Marstek app, or set the IP by hand.");
             else balloon(kAppName, std::to_wstring(n) + L" device(s) found. Pick one under Device in the tray menu.");
             updateTray(NIM_MODIFY);
@@ -1037,7 +1239,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     {
         std::lock_guard<std::mutex> l(g_mx);
-        g_discovering = g_set.ip.empty();
+        g_discovering = g_set.link == Link::Ble ? g_set.bleAddr == 0 : g_set.ip.empty();
     }
     updateTray(NIM_ADD);
 
