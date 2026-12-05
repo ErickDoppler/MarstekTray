@@ -1,12 +1,21 @@
 # Marstek Tray
 
-Windows tray monitor and Android power meter for Marstek Venus power stations (C/D/E/A, E mini).
+Multi-platform monitor for Marstek Venus power stations (C/D/E/A, E mini):
+- **Windows:** tray app.
+- **Android:** full-screen power meter.
+- **Linux** (Raspberry Pi, Ubuntu, Mint): terminal dashboard.
 
-![Marstek Tray panel: Venus E 3.0 at 72 %, charging 1.12 kW from the power line while 311 W goes out of the backup socket; full in 1 h 15 min. The tray icon shows 72.](docs/screenshot.png)
+| Android power meter | Windows tray panel |
+|---|---|
+| ![Android power meter: 249 W total power out in big neon digits, battery 100 % in a segmented bar, telemetry underneath.](docs/android-meter.png) | ![Marstek Tray panel: Venus E 3.0 at 72 %, charging 1.12 kW from the power line while 311 W goes out of the backup socket; full in 1 h 15 min. The tray icon shows 72.](docs/screenshot.png) |
+| ![Android details screen, opened by holding the meter for 1 s.](docs/android-details.png) | ![The Android meter mid-glitch: bands of the big number slip sideways.](docs/android-meter-glitch.png) |
+| **Linux terminal dashboard** | |
+| ![marstop, the Linux terminal dashboard, on a Raspberry Pi: big power-out digits, gradient battery meter, braille history graph.](docs/linux-top.png) | ![marstop in a small 80x24 terminal.](docs/linux-small.png) |
 
 **[Download the latest release](https://github.com/ErickDoppler/MarstekTray/releases/latest)**:
 - **Windows:** a single `MarstekTray.exe`, no installer.
 - **Android 9 or later:** `MarstekTray.apk` (see [Android](#android)).
+- **Linux:** `marstop-linux-arm64` for a Raspberry Pi with a 64-bit OS; on any other Linux, build it with `linux/build.sh` (see [Linux](#linux-terminal)).
 
 It shows the power drawn from the power line, the inverter output and the battery charge. It can connect two ways; pick one under **Connection** in the tray menu:
 
@@ -61,13 +70,7 @@ The default poll interval is 60 s. The HA project reports that some devices beco
 
 ## Android
 
-The `android/` folder holds the same monitor for Android 9 and later.
-
-![Android power meter: 249 W total power out in big neon digits, battery 100 % in a segmented bar, "down to 12% in more than 2 days", telemetry underneath.](docs/android-meter.png)
-
-| Details screen (hold 1 s) | The big number's glitch, once every 20 s |
-|---|---|
-| ![Android details screen: the same panel as the Windows popup, with live mode on.](docs/android-details.png) | ![The power meter mid-glitch: bands of the big number slip sideways.](docs/android-meter-glitch.png) |
+The `android/` folder holds the same monitor for Android 9 and later. The screenshots are at the top of this page.
 
 To install, download `MarstekTray.apk` from the release on the phone and open it. Android asks you to allow installing apps from that source once.
 
@@ -98,6 +101,81 @@ $env:JAVA_HOME = "C:\workenv\jdk"
 C:\workenv\gradle\bin\gradle.bat assembleRelease
 ```
 Output: `android\app\build\outputs\apk\release\app-release.apk`. It is signed with the local debug key; a real release key is still to be set up.
+
+## Linux (terminal)
+
+`linux/` holds **marstop**, a btop-style terminal dashboard. It is tested on a Raspberry Pi 3 with Raspberry Pi OS (Debian 13) and should work on Ubuntu, Mint and other distributions with BlueZ:
+- **Power out:** big block digits.
+- **Battery:** a gradient meter with "full in" / "down to 12% in", plus energy stored and temperature.
+- **History:** a braille graph with power out going up and line in mirrored down. It is kept in `~/.cache/marstop/` across restarts.
+
+![marstop in a 120x34 terminal: 347 W power out in big digits, battery 100 % in a gradient meter, history graph below.](docs/linux-top.png)
+
+It needs no libraries: Bluetooth goes through BlueZ, spoken directly over the system D-Bus, and Wi-Fi uses plain UDP.
+
+### Install
+
+**Raspberry Pi with a 64-bit OS:** download `marstop-linux-arm64` from the [latest release](https://github.com/ErickDoppler/MarstekTray/releases/latest). It is statically linked, so it runs on any 64-bit ARM Linux.
+```sh
+chmod +x marstop-linux-arm64
+mkdir -p ~/.local/bin && mv marstop-linux-arm64 ~/.local/bin/marstop
+marstop
+```
+
+**Any other Linux** (Ubuntu, Mint, 32-bit Raspberry Pi OS…): build it. It takes a minute on a PC and about 2 minutes on a Raspberry Pi 3.
+```sh
+git clone https://github.com/ErickDoppler/MarstekTray.git
+cd MarstekTray
+linux/build.sh --deps --install
+marstop
+```
+What `build.sh` does:
+- `--deps` installs the compiler, `g++`, with apt, dnf, pacman or zypper, using sudo. Leave it out if you already have one.
+- `--install` copies the program to `~/.local/bin`; no sudo is needed. Use `--system` for `/usr/local/bin` instead.
+- `--clean` rebuilds from scratch.
+- Without options, it only builds `linux/build/marstop`.
+- When you run it again, it recompiles only the files that changed.
+
+If the shell says `marstop: command not found` right after the first install, log out and in once: most distributions put `~/.local/bin` on the PATH only when it exists at login. Until then, run `~/.local/bin/marstop`.
+
+If you prefer CMake: `cmake -S linux -B build && cmake --build build`.
+
+### Bluetooth
+
+Bluetooth must be on:
+- Run `bluetoothctl power on`. `build.sh` reminds you when it is off.
+- If that fails with `org.bluez.Error.Failed`, the radio is blocked. Run `sudo rfkill unblock bluetooth`, then power it on again.
+
+On first start marstop searches for the station and picks it if it finds exactly one. As with the other apps, close the Marstek app on your phone: the station accepts one Bluetooth connection at a time.
+
+On a Raspberry Pi 4 or 400 connected by 2.4 GHz Wi-Fi, Bluetooth LE connections can fail right after connecting, because Wi-Fi and Bluetooth share one radio chip. Use Ethernet or 5 GHz Wi-Fi, a USB Bluetooth dongle, or the Wi-Fi connection mode. A Pi 3 on 2.4 GHz worked in testing.
+
+### Use
+
+| Key | Action |
+|---|---|
+| `q` | quit |
+| `r` | refresh now |
+| `s` | search for stations |
+| `c` | switch between Bluetooth and Wi-Fi |
+| `i` | type the station's IP |
+| `+` / `-` | change the reading interval |
+| `f` | flip the power direction |
+| `d` | write diagnostics to `~/marstop-diagnostics.txt` |
+
+It adapts to the terminal size, down to 60x18:
+
+![marstop in an 80x24 terminal: the same panels, smaller.](docs/linux-small.png)
+
+To run it on a Pi from another computer: `ssh -t pi@<pi-address> marstop`. The `-t` matters, because marstop needs a terminal.
+
+For scripts:
+- `marstop --once` prints one line.
+- `marstop --json` prints one JSON object.
+- `marstop --scan` lists stations.
+- `marstop --help` shows all options.
+
+Settings are in `~/.config/marstop/config`. Colours are 24-bit when `COLORTERM` is `truecolor`, otherwise 256 colours. Windows Terminal, GNOME Terminal and the Mint terminal all support 24-bit colour: add `export COLORTERM=truecolor` to `~/.bashrc` on the Pi if colours look flat over SSH.
 
 ## Build (Windows)
 ```powershell
