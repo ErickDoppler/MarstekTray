@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same tile as the Windows icon: navy to teal, top-left to bottom-right. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <gradient
+        android:angle="315"
+        android:startColor="#161E40"
+        android:endColor="#087684"
+        android:type="linear" />
+</shape>

@@ -1,10 +1,12 @@
 # Marstek Tray
 
-Windows tray monitor for Marstek Venus power stations (C/D/E/A, E mini).
+Windows tray monitor and Android power meter for Marstek Venus power stations (C/D/E/A, E mini).
 
 ![Marstek Tray panel: Venus E 3.0 at 72 %, charging 1.12 kW from the power line while 311 W goes out of the backup socket; full in 1 h 15 min. The tray icon shows 72.](docs/screenshot.png)
 
-**[Download the latest release](https://github.com/ErickDoppler/MarstekTray/releases/latest)**: a single `MarstekTray.exe`, no installer.
+**[Download the latest release](https://github.com/ErickDoppler/MarstekTray/releases/latest)**:
+- **Windows:** a single `MarstekTray.exe`, no installer.
+- **Android 9 or later:** `MarstekTray.apk` (see [Android](#android)).
 
 It shows the power drawn from the power line, the inverter output and the battery charge. It can connect two ways; pick one under **Connection** in the tray menu:
 
@@ -57,7 +59,47 @@ The sign conventions come from the ha-marstek-local-api project. If the panel sh
 
 The default poll interval is 60 s. The HA project reports that some devices become unstable when polled faster.
 
-## Build
+## Android
+
+The `android/` folder holds the same monitor for Android 9 and later.
+
+![Android power meter: 249 W total power out in big neon digits, battery 100 % in a segmented bar, "down to 12% in more than 2 days", telemetry underneath.](docs/android-meter.png)
+
+| Details screen (hold 1 s) | The big number's glitch, once every 20 s |
+|---|---|
+| ![Android details screen: the same panel as the Windows popup, with live mode on.](docs/android-details.png) | ![The power meter mid-glitch: bands of the big number slip sideways.](docs/android-meter-glitch.png) |
+
+To install, download `MarstekTray.apk` from the release on the phone and open it. Android asks you to allow installing apps from that source once.
+
+The status-bar notification plays the tray icon's role: its icon shows the charge %.
+
+Power use is kept low:
+- No service runs between updates.
+- Android's JobScheduler wakes the app every 15 min (the minimum; 30 min, 1 h, 2 h or off are options). Android batches that wake-up with other apps' work and skips it while the phone's battery is low.
+- Each update is one short connect-read-disconnect. Over Bluetooth the app connects straight to the saved address, with no scanning.
+- Live updates every 60 s happen only while the app is on screen.
+- No libraries: about 85 KB.
+
+The app opens on a full-screen landscape **power meter**:
+- **Big number:** total power out (house wiring plus backup socket).
+- **Battery bar:** a segmented bar with "full in" / "down to 12% in".
+- **Telemetry:** temperature, line in, energy stored, firmware and link.
+
+To open the **details screen** (the full panel, setup and Settings), hold the screen or either volume key for 1 second. A ring fills while you hold. Short taps do nothing. To go back to the meter, press Back or the **POWER DISPLAY** button. On first start the app opens the details screen so you can pick the station.
+
+The meter also starts **live mode**: a foreground service that reads the station every 60 s and keeps the screen on, also while the details screen is open. Live mode is meant for a phone used as a permanent display on a charger. The meter redraws the full picture only when a new reading arrives. In between, only small animations run: a battery-bar sweep every 5 s, and the big number's glitch every 20 s. That keeps it at about 3 % of one CPU core on a Galaxy Note 3. Stop it with **Stop live mode** in its notification, or under Settings → Live mode.
+
+Permissions: Bluetooth (Android 12+: "Nearby devices"), notifications (Android 13+). On Android 9–11, Location is needed only to scan for the station the first time; later updates connect directly.
+
+Build the APK:
+```powershell
+cd android
+$env:JAVA_HOME = "C:\workenv\jdk"
+C:\workenv\gradle\bin\gradle.bat assembleRelease
+```
+Output: `android\app\build\outputs\apk\release\app-release.apk`. It is signed with the local debug key; a real release key is still to be set up.
+
+## Build (Windows)
 ```powershell
 .\build.ps1
 ```

@@ -2,3 +2,11 @@ build/
 *.exe
 *.obj
 *.o
+
+# Android
+.gradle/
+local.properties
+*.apk
+*.aab
+.idea/
+

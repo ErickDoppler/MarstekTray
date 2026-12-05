@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Battery 80 % full with a lightning bolt; geometry from tools/makeicon.cpp
+     mapped into the 66 dp safe zone of the 108 dp adaptive icon. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- empty part of the cell -->
+    <path
+        android:fillColor="#8C061022"
+        android:pathData="M39.9,47.2 H63.9 A2,2 0 0 1 65.9,49.2 V58.8 A2,2 0 0 1 63.9,60.8 H39.9 A2,2 0 0 1 37.9,58.8 V49.2 A2,2 0 0 1 39.9,47.2 Z" />
+    <!-- charge, 80 % -->
+    <path
+        android:fillColor="#4BD36A"
+        android:pathData="M39.9,47.2 H60.3 V60.8 H39.9 A2,2 0 0 1 37.9,58.8 V49.2 A2,2 0 0 1 39.9,47.2 Z" />
+    <!-- outline -->
+    <path
+        android:strokeColor="#F5F8FC"
+        android:strokeWidth="3.1"
+        android:fillColor="#00000000"
+        android:pathData="M37.6,43.9 H66.2 A3,3 0 0 1 69.2,46.9 V61.1 A3,3 0 0 1 66.2,64.1 H37.6 A3,3 0 0 1 34.6,61.1 V46.9 A3,3 0 0 1 37.6,43.9 Z" />
+    <!-- terminal -->
+    <path
+        android:fillColor="#F5F8FC"
+        android:pathData="M70.6,48.9 H74.4 A1.5,1.5 0 0 1 75.9,50.4 V57.6 A1.5,1.5 0 0 1 74.4,59.1 H70.6 Z" />
+    <!-- bolt -->
+    <path
+        android:fillColor="#FFC83C"
+        android:strokeColor="#0E162C"
+        android:strokeWidth="1.7"
+        android:strokeLineJoin="round"
+        android:pathData="M57.3,36.9 L45.3,56.1 L52.5,56.1 L48.9,71.1 L62.7,50.7 L55.2,50.7 L60.0,36.9 Z" />
+</vector>
