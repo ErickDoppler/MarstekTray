@@ -55,6 +55,7 @@ enum : UINT {
     ID_EXIT,
     ID_LINK_WIFI,
     ID_LINK_BLE,
+    ID_COPY_DIAG,
     ID_INTERVAL_BASE = 200,   // + seconds index
     ID_DEVICE_BASE = 300,     // + index into found list
 };
@@ -91,10 +92,14 @@ struct Snapshot {
     bool hasTemp = false;    double temp = 0;
     bool hasRated = false;   double ratedWh = 0;
     bool hasRemain = false;  double remainWh = 0;  // reported directly (Bluetooth)
+    double batPAvg = 0;  // battery power smoothed over polls, for time estimates
     bool hasCt = false;      double ctTotal = 0;
     std::string mode;
 
     SYSTEMTIME updated{};
+
+    // Last raw Bluetooth replies, for "Copy diagnostics".
+    std::vector<uint8_t> raw03, raw14;
 };
 
 struct Found {
@@ -314,6 +319,15 @@ static bool rpc(Udp& u, const sockaddr_in& dst, const char* method, const char* 
     return false;
 }
 
+// Battery power for the time estimates: averaged with the previous poll so a
+// single spike does not swing the estimate; restarts when the direction flips.
+// `s` still holds the previous average (it was copied from the last snapshot).
+static void smoothBatteryPower(Snapshot& s) {
+    if (!s.hasBatP) { s.batPAvg = 0; return; }
+    if (s.batPAvg * s.batP > 0) s.batPAvg = 0.5 * s.batPAvg + 0.5 * s.batP;
+    else s.batPAvg = s.batP;
+}
+
 // ---------------------------------------------------------------- polling
 // Scaling quirks taken from ha-marstek-local-api (compatibility.py):
 // hardware v2 firmware < 154 reports battery power in 0.1 W.
@@ -397,6 +411,7 @@ static void pollOnce(Udp& u, const Settings& st, int cycle) {
     if (s.hasRated && (s.ratedWh < 300 || s.ratedWh > 100000)) s.hasRated = false;
 
     if (st.flipSigns) { s.ongrid = -s.ongrid; s.batP = -s.batP; }
+    smoothBatteryPower(s);
 
     s.online = anyOk;
     s.error = anyOk ? std::string() : lastErr;
@@ -526,6 +541,8 @@ static void blePoll(BleSession& b, const Settings& st) {
     bool ok3 = b.query(0x03, status, 5000, e3);         // status block
     bool ok14 = !sleepOrQuit(300) && b.query(0x14, bms, 5000, e14);  // battery (BMS)
     b.close();
+    s.raw03 = ok3 ? status : std::vector<uint8_t>();
+    s.raw14 = ok14 ? bms : std::vector<uint8_t>();
 
     if (ok3 && status.size() >= 14) {
         // AC power: positive = the inverter feeds the house.
@@ -536,6 +553,11 @@ static void blePoll(BleSession& b, const Settings& st) {
         s.hasSoc = true;
         s.soc = status[11];
         s.fw = rdU16(status, 12);
+        // Backup (off-grid) socket power at offset 0: labelled "Backup Power"
+        // by rweijnen/marstek-venus-monitor; not in the hmjs table. Unconfirmed
+        // on the Venus E 3.0. "Copy diagnostics" gives the raw bytes to check.
+        s.hasOffgrid = true;
+        s.offgrid = std::fabs(double(rdI16(status, 0)));
         size_t bo = 112 + (fam == BleFamily::Venus3Pv ? 28 : 0);
         if (fam != BleFamily::Venus && status.size() >= bo + 2) {
             s.hasBatP = true;
@@ -558,6 +580,7 @@ static void blePoll(BleSession& b, const Settings& st) {
     }
     if (s.hasSoc && (s.soc < 0 || s.soc > 100)) s.hasSoc = false;
     if (st.flipSigns) { s.ongrid = -s.ongrid; s.batP = -s.batP; }
+    smoothBatteryPower(s);
 
     bool any = ok3 || ok14;
     s.online = any;
@@ -663,6 +686,70 @@ static double inverterOut(const Snapshot& s) {
     if (s.hasOffgrid && s.offgrid > 0) v += s.offgrid;
     return v;
 }
+
+// Time estimates. Linear: assumes the current (smoothed) battery power holds.
+// Real charging slows near full, so "full in" tends to be optimistic.
+static const double kReservePct = 12.0;  // discharge estimate target
+
+struct Eta {
+    bool valid = false;
+    bool charging = false;
+    double hours = 0;
+};
+
+static Eta batteryEta(const Snapshot& s) {
+    Eta e;
+    BatState bs = batState(s);
+    if ((bs != BatState::Charging && bs != BatState::Discharging) || !s.hasRated || s.ratedWh <= 0) return e;
+    double stored;
+    if (s.hasRemain) stored = s.remainWh;
+    else if (s.hasSoc) stored = s.ratedWh * s.soc / 100.0;
+    else return e;
+    double p = std::fabs(s.batPAvg);
+    if (p < 15) return e;
+    e.charging = bs == BatState::Charging;
+    double target = e.charging ? s.ratedWh : s.ratedWh * kReservePct / 100.0;
+    double wh = e.charging ? target - stored : stored - target;
+    e.hours = std::max(wh, 0.0) / p;
+    e.valid = true;
+    return e;
+}
+
+// "2 h 15 min (17:40)"; empty when there is no estimate.
+static std::wstring etaText(const Eta& e) {
+    if (!e.valid) return {};
+    if (e.hours <= 0) return e.charging ? L"full" : L"at reserve";
+    if (e.hours > 48) return L"more than 2 days";
+    int mins = int(std::lround(e.hours * 60));
+    wchar_t b[96];
+    if (mins < 60) swprintf(b, 96, L"%d min", std::max(mins, 1));
+    else swprintf(b, 96, L"%d h %02d min", mins / 60, mins % 60);
+    if (e.hours > 24) return b;
+    // Clock time it is reached (local time arithmetic only, no zone change).
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    FILETIME ft;
+    SystemTimeToFileTime(&now, &ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    u.QuadPart += ULONGLONG(mins) * 60ULL * 10000000ULL;
+    ft.dwLowDateTime = u.LowPart;
+    ft.dwHighDateTime = u.HighPart;
+    SYSTEMTIME at;
+    FileTimeToSystemTime(&ft, &at);
+    wchar_t c[160];
+    swprintf(c, 160, L"%ls (%ls%02d:%02d)", b, at.wDay != now.wDay ? L"tomorrow " : L"", at.wHour, at.wMinute);
+    return c;
+}
+
+static std::wstring etaLabel(const Eta& e) {
+    if (e.charging) return L"Full in";
+    wchar_t b[64];
+    swprintf(b, 64, L"Down to %.0f%% in", kReservePct);
+    return b;
+}
+
 static COLORREF stateColor(const Snapshot& s) {
     switch (batState(s)) {
         case BatState::Charging: return RGB(46, 160, 67);
@@ -755,7 +842,10 @@ static std::wstring tooltip(const Snapshot& s, bool discovering) {
         case BatState::Idle: t += L", idle"; break;
         default: break;
     }
-    t += L"\nLine in " + fmtW(gridIn(s)) + L"\nInverter out " + fmtW(inverterOut(s));
+    t += L"\nLine in " + fmtW(gridIn(s)) + L"\nPower out " + fmtW(inverterOut(s));
+    if (s.hasOffgrid) t += L" (backup " + fmtW(s.offgrid) + L")";
+    Eta e = batteryEta(s);
+    if (e.valid) t += L"\n" + etaLabel(e) + L" " + etaText(e);
     return t.substr(0, 127);
 }
 
@@ -805,9 +895,12 @@ static std::vector<Row> popupRows(const Snapshot& s) {
     if (!s.online && !s.everOnline) return rows;
     rows.push_back({L"Power line in", s.hasOngrid ? fmtW(gridIn(s)) : L"—", gridIn(s) > 0 ? RGB(120, 180, 255) : fg});
     std::wstring inv = (s.hasOngrid || s.hasOffgrid) ? fmtW(inverterOut(s)) : L"—";
-    rows.push_back({L"Inverter out", inv, inverterOut(s) > 0 ? RGB(240, 170, 70) : fg});
-    if (s.hasOffgrid && s.offgrid > 0)
-        rows.push_back({L"   of which backup socket", fmtW(s.offgrid), dim});
+    rows.push_back({L"Power out (total)", inv, inverterOut(s) > 0 ? RGB(240, 170, 70) : fg});
+    if (s.hasOffgrid) {
+        double house = s.hasOngrid && s.ongrid < 0 ? -s.ongrid : 0;
+        rows.push_back({L"   to house wiring", fmtW(house), dim});
+        rows.push_back({L"   backup socket", fmtW(s.offgrid), s.offgrid > 0 ? RGB(240, 170, 70) : dim});
+    }
     std::wstring bat = L"—";
     switch (batState(s)) {
         case BatState::Charging: bat = L"charging " + fmtW(s.batP); break;
@@ -816,6 +909,8 @@ static std::vector<Row> popupRows(const Snapshot& s) {
         default: break;
     }
     rows.push_back({L"Battery", bat, batState(s) == BatState::Unknown ? dim : stateColor(s)});
+    Eta eta = batteryEta(s);
+    if (eta.valid) rows.push_back({L"   " + etaLabel(eta), etaText(eta), stateColor(s)});
     if ((s.hasRemain || s.hasSoc) && s.hasRated) {
         double rem = s.hasRemain ? s.remainWh : s.ratedWh * s.soc / 100.0;
         wchar_t b[64];
@@ -1051,6 +1146,58 @@ static void showIpDialog() {
     SendMessageW(ipEdit, EM_SETSEL, 0, -1);
 }
 
+// ---------------------------------------------------------------- diagnostics
+static void hexDump(std::string& out, const char* title, const std::vector<uint8_t>& p) {
+    char line[160];
+    snprintf(line, sizeof line, "%s (%zu bytes), offsets in decimal:\r\n", title, p.size());
+    out += line;
+    if (p.empty()) { out += "  (no reply)\r\n"; return; }
+    for (size_t i = 0; i < p.size(); i += 16) {
+        int n = snprintf(line, sizeof line, "%4zu:", i);
+        for (size_t k = i; k < i + 16 && k < p.size(); ++k) n += snprintf(line + n, sizeof line - n, " %02X", p[k]);
+        out += line;
+        out += "\r\n";
+    }
+}
+
+static void copyDiagnostics() {
+    Snapshot s = snapCopy();
+    Settings st = settingsCopy();
+    std::string t;
+    char b[512];
+    snprintf(b, sizeof b, "Marstek Tray diagnostics %04d-%02d-%02d %02d:%02d:%02d (last update)\r\n", s.updated.wYear,
+             s.updated.wMonth, s.updated.wDay, s.updated.wHour, s.updated.wMinute, s.updated.wSecond);
+    t += b;
+    if (st.link == Link::Ble)
+        snprintf(b, sizeof b, "Link: Bluetooth %s %s, device %s, fw %d\r\n", st.bleName.c_str(),
+                 bleAddrToString(st.bleAddr).c_str(), s.device.c_str(), s.fw);
+    else
+        snprintf(b, sizeof b, "Link: Wi-Fi %s:%d, device %s, fw %d\r\n", st.ip.c_str(), st.port, s.device.c_str(), s.fw);
+    t += b;
+    snprintf(b, sizeof b,
+             "Decoded: online=%d soc=%s%.0f ac_grid_side=%s%.0f backup=%s%.0f battery=%s%.0f flip=%d\r\n"
+             "Error: %s\r\n",
+             s.online, s.hasSoc ? "" : "?", s.soc, s.hasOngrid ? "" : "?", s.ongrid, s.hasOffgrid ? "" : "?", s.offgrid,
+             s.hasBatP ? "" : "?", s.batP, st.flipSigns, s.error.empty() ? "-" : s.error.c_str());
+    t += b;
+    if (st.link == Link::Ble) {
+        hexDump(t, "Status 0x03", s.raw03);
+        hexDump(t, "Battery 0x14", s.raw14);
+    }
+
+    std::wstring w = u2w(t);
+    if (!OpenClipboard(g_main)) return;
+    EmptyClipboard();
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, (w.size() + 1) * sizeof(wchar_t));
+    if (h) {
+        memcpy(GlobalLock(h), w.c_str(), (w.size() + 1) * sizeof(wchar_t));
+        GlobalUnlock(h);
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+    balloon(kAppName, L"Diagnostics copied to the clipboard.");
+}
+
 // ---------------------------------------------------------------- tray menu
 static void showMenu() {
     Settings st = settingsCopy();
@@ -1101,6 +1248,7 @@ static void showMenu() {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)iv, L"Update every");
     AppendMenuW(m, MF_STRING | (st.flipSigns ? MF_CHECKED : 0), ID_FLIP, L"Flip power direction");
     AppendMenuW(m, MF_STRING | (autostartEnabled() ? MF_CHECKED : 0), ID_AUTOSTART, L"Start with Windows");
+    AppendMenuW(m, MF_STRING, ID_COPY_DIAG, L"Copy diagnostics");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXIT, L"Exit");
 
@@ -1115,6 +1263,7 @@ static void showMenu() {
     else if (cmd == ID_REFRESH) SetEvent(g_wakeEvt);
     else if (cmd == ID_DISCOVER) { g_discoverReq = true; SetEvent(g_wakeEvt); }
     else if (cmd == ID_SET_IP) showIpDialog();
+    else if (cmd == ID_COPY_DIAG) copyDiagnostics();
     else if (cmd == ID_FLIP) {
         { std::lock_guard<std::mutex> l(g_mx); g_set.flipSigns = !g_set.flipSigns; }
         saveSettings();
