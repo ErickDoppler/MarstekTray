@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.erickdoppler.marstektray"
         minSdk = 28          // Android 9
         targetSdk = 34
-        versionCode = 10300
-        versionName = "1.3.0"
+        versionCode = 10301
+        versionName = "1.3.1"
     }
 
     buildTypes {

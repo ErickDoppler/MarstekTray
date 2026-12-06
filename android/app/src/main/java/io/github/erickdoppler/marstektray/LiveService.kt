@@ -1,9 +1,12 @@
 package io.github.erickdoppler.marstektray
 
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.IntentFilter
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -11,8 +14,9 @@ import android.os.IBinder
 import android.os.PowerManager
 
 /**
- * Live mode: a foreground service that reads the station every 60 s and keeps
- * the phone's screen on, for a phone used as a permanent power display.
+ * Live mode: a foreground service that reads the station and keeps the phone's
+ * screen on, for a phone used as a permanent power display. It reads every 10 s
+ * while the phone is on a charger and every 60 s on battery, to spare it.
  * Runs until stopped from its notification or from Settings.
  */
 class LiveService : Service() {
@@ -22,8 +26,30 @@ class LiveService : Service() {
 
     private val tick = object : Runnable {
         override fun run() {
+            val t0 = System.currentTimeMillis()
             try { Poller.poll(this@LiveService) } catch (_: Throwable) {}
-            worker.postDelayed(this, PERIOD_MS)
+            // Period counts from the start of a read; a read takes several seconds over Bluetooth,
+            // so keep a short rest so the station's link is never busy all the time.
+            val wait = (periodMs() - (System.currentTimeMillis() - t0)).coerceAtLeast(MIN_REST_MS)
+            // A start request that arrived during the read has queued another run: keep only one chain.
+            worker.removeCallbacks(this)
+            worker.postDelayed(this, wait)
+        }
+    }
+
+    private fun periodMs(): Long = if (onCharger()) PERIOD_CHARGING_MS else PERIOD_BATTERY_MS
+
+    private fun onCharger(): Boolean {
+        val i = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        return (i?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+    }
+
+    // Cable in: read now and switch to 10 s. Cable out: back to 60 s counted from the last reading.
+    private val powerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            worker.removeCallbacks(tick)
+            val age = System.currentTimeMillis() - Store.load(this@LiveService).updated
+            worker.postDelayed(tick, (periodMs() - age).coerceAtLeast(0L))
         }
     }
 
@@ -34,6 +60,10 @@ class LiveService : Service() {
         running = true
         thread = HandlerThread("live").apply { start() }
         worker = Handler(thread.looper)
+        registerReceiver(powerReceiver, IntentFilter().apply {
+            addAction(Intent.ACTION_POWER_CONNECTED)
+            addAction(Intent.ACTION_POWER_DISCONNECTED)
+        }, null, worker)
     }
 
     @Suppress("DEPRECATION", "WakelockTimeout")
@@ -54,13 +84,14 @@ class LiveService : Service() {
         }
         worker.removeCallbacks(tick)
         val age = System.currentTimeMillis() - Store.load(this).updated
-        worker.postDelayed(tick, if (age > PERIOD_MS) 0 else PERIOD_MS - age)
+        worker.postDelayed(tick, (periodMs() - age).coerceAtLeast(0L))
         return START_STICKY
     }
 
     override fun onDestroy() {
         running = false
         worker.removeCallbacks(tick)
+        try { unregisterReceiver(powerReceiver) } catch (_: Throwable) {}
         thread.quitSafely()
         screenLock?.let { if (it.isHeld) it.release() }
         screenLock = null
@@ -70,7 +101,9 @@ class LiveService : Service() {
     }
 
     companion object {
-        const val PERIOD_MS = 60_000L
+        const val PERIOD_CHARGING_MS = 10_000L
+        const val PERIOD_BATTERY_MS = 60_000L
+        private const val MIN_REST_MS = 2_000L
         private const val ACTION_STOP = "stop"
 
         @Volatile var running = false

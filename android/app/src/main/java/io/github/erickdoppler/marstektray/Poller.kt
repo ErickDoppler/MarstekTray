@@ -21,12 +21,14 @@ object Poller {
             r.online = true
             r.everOnline = true
             r.error = ""
+            r.fails = 0
             r.updated = System.currentTimeMillis()
             r
         } catch (e: Exception) {
-            // Keep the last values on screen, marked as not current.
+            // Keep the last values on screen; only the third failed read in a row marks the link lost.
             prev.copy().apply {
-                online = false
+                fails = prev.fails + 1
+                online = prev.online && fails < MAX_FAILS
                 error = e.message ?: e.javaClass.simpleName
             }
         }

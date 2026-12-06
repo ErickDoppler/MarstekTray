@@ -265,7 +265,9 @@ object BlePoll {
         val replies = BleLink(ctx).query(st.bleAddr, intArrayOf(0x03, 0x14))
         val status = replies[0x03]
         val bms = replies[0x14]
-        s.raw03 = status?.toHex() ?: ""
+        // No status reply means no power out: that is a failed read, not an empty one.
+        if (status == null || status.size < 14) throw IOException("The station did not send its status")
+        s.raw03 = status.toHex()
         s.raw14 = bms?.toHex() ?: ""
 
         if (status != null && status.size >= 14) {
@@ -292,6 +294,9 @@ object BlePoll {
             }
             if (tmax > -1e9) s.temp = tmax
         }
+        // The second reply can be missing alone: keep what it would have refreshed.
+        if (s.temp == null) s.temp = prev.temp
+        if (s.batP == null) s.batP = prev.batP
         s.soc?.let { if (it < 0 || it > 100) s.soc = null }
         if (st.flip) { s.ongrid = s.ongrid?.let { -it }; s.batP = s.batP?.let { -it } }
         return s

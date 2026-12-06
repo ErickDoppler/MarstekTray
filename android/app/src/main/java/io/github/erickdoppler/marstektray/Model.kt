@@ -55,6 +55,7 @@ class Snapshot {
     var device = ""
     var fw = 0
     var cycle = 0
+    var fails = 0                 // consecutive failed reads; the link counts as lost after MAX_FAILS
 
     var soc: Double? = null
     var ongrid: Double? = null    // W, + = drawn from the power line
@@ -82,7 +83,7 @@ class Snapshot {
     fun toJson(): String {
         val o = JSONObject()
         o.put("online", online); o.put("everOnline", everOnline); o.put("error", error)
-        o.put("device", device); o.put("fw", fw); o.put("cycle", cycle); o.put("mode", mode)
+        o.put("device", device); o.put("fw", fw); o.put("cycle", cycle); o.put("fails", fails); o.put("mode", mode)
         o.put("batPAvg", batPAvg); o.put("updated", updated); o.put("raw03", raw03); o.put("raw14", raw14)
         fun putD(k: String, v: Double?) { if (v != null) o.put(k, v) }
         putD("soc", soc); putD("ongrid", ongrid); putD("offgrid", offgrid); putD("batP", batP); putD("pv", pv)
@@ -97,7 +98,7 @@ class Snapshot {
             val o = try { JSONObject(text) } catch (e: Exception) { return s }
             s.online = o.optBoolean("online"); s.everOnline = o.optBoolean("everOnline")
             s.error = o.optString("error"); s.device = o.optString("device"); s.fw = o.optInt("fw")
-            s.cycle = o.optInt("cycle"); s.mode = o.optString("mode"); s.batPAvg = o.optDouble("batPAvg", 0.0)
+            s.cycle = o.optInt("cycle"); s.fails = o.optInt("fails"); s.mode = o.optString("mode"); s.batPAvg = o.optDouble("batPAvg", 0.0)
             s.updated = o.optLong("updated"); s.raw03 = o.optString("raw03"); s.raw14 = o.optString("raw14")
             fun d(k: String): Double? = if (o.has(k)) o.optDouble(k) else null
             s.soc = d("soc"); s.ongrid = d("ongrid"); s.offgrid = d("offgrid"); s.batP = d("batP"); s.pv = d("pv")
@@ -180,6 +181,8 @@ fun smoothBatteryPower(s: Snapshot, prevAvg: Double) {
 // Linear: assumes the current (smoothed) battery power holds. Charging slows
 // near full, so "Full in" tends to be a little early.
 const val RESERVE_PCT = 12.0
+/** Failed reads in a row before the display gives up on the last values and shows "----". */
+const val MAX_FAILS = 3
 
 class Eta(val charging: Boolean, val hours: Double)
 

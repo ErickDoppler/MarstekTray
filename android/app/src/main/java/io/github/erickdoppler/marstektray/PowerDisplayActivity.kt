@@ -348,7 +348,7 @@ class PowerDisplayView(ctx: Context, private val st: Settings) : android.view.Vi
         // ---- Big number: total power out
         val labelY = h * 0.21f
         text(c, "POWER OUT  //  TOTAL LOAD", w / 2, labelY, small * 1.05f, Color.argb(200, 0, 240, 255), monoBold, Paint.Align.CENTER)
-        val has = s.everOnline && (s.ongrid != null || s.offgrid != null)
+        val has = s.everOnline && s.online && (s.ongrid != null || s.offgrid != null)
         val out = powerOut(s)
         val (num, unit) = when {
             !has -> "----" to "W"
@@ -454,11 +454,25 @@ class PowerDisplayView(ctx: Context, private val st: Settings) : android.view.Vi
             bs == BatState.IDLE -> "■ IDLE"
             else -> ""
         }
-        text(c, etaLine, barL, etaY, h * 0.05f, acc, monoBold, glow = h * 0.012f)
-        if (s.online && s.batP != null) {
-            val bp = s.batP!!
-            text(c, (if (bp >= 0) "+" else "−") + fmtW(bp), barR, etaY, h * 0.05f, acc, monoBold, Paint.Align.RIGHT, glow = h * 0.012f)
+        // The battery power sits at the right end of the same row: the ETA gets what is left
+        // of the row, shrinks a little if needed, and drops its clock part as a last resort.
+        val bpText = if (s.online && s.batP != null) { val bp = s.batP!!; (if (bp >= 0) "+" else "−") + fmtW(bp) } else ""
+        val etaSize = h * 0.05f
+        tp.typeface = monoBold
+        tp.textSize = etaSize
+        val bpW = if (bpText.isEmpty()) 0f else tp.measureText(bpText) + etaSize * 1.5f
+        val room = (barR - barL) - bpW
+        var etaShown = etaLine
+        var etaTs = etaSize
+        // The ▼ comes from a fallback font, so widths are not exactly proportional: step down until it fits.
+        var guard = 0
+        while (tp.measureText(etaShown) > room && etaTs > etaSize * 0.7f && guard++ < 12) {
+            etaTs = max(etaSize * 0.7f, etaTs * 0.97f)
+            tp.textSize = etaTs
         }
+        if (tp.measureText(etaShown) > room && etaShown.contains(" (")) etaShown = etaShown.substringBefore(" (")
+        text(c, etaShown, barL, etaY, etaTs, acc, monoBold, glow = h * 0.012f)
+        if (bpText.isNotEmpty()) text(c, bpText, barR, etaY, etaSize, acc, monoBold, Paint.Align.RIGHT, glow = h * 0.012f)
 
         // ---- Telemetry
         val cells = ArrayList<Pair<String, String>>()

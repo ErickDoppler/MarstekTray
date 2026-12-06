@@ -80,7 +80,7 @@ Power use is kept low:
 - No service runs between updates.
 - Android's JobScheduler wakes the app every 15 min (the minimum; 30 min, 1 h, 2 h or off are options). Android batches that wake-up with other apps' work and skips it while the phone's battery is low.
 - Each update is one short connect-read-disconnect. Over Bluetooth the app connects straight to the saved address, with no scanning.
-- Live updates every 60 s happen only while the app is on screen.
+- Live updates happen only while the app is on screen: every 10 s on a charger, every 60 s on battery.
 - No libraries: about 85 KB.
 
 The app opens on a full-screen landscape **power meter**:
@@ -90,7 +90,7 @@ The app opens on a full-screen landscape **power meter**:
 
 To open the **details screen** (the full panel, setup and Settings), hold the screen or either volume key for 1 second. A ring fills while you hold. Short taps do nothing. To go back to the meter, press Back or the **POWER DISPLAY** button. On first start the app opens the details screen so you can pick the station.
 
-The meter also starts **live mode**: a foreground service that reads the station every 60 s and keeps the screen on, also while the details screen is open. Live mode is meant for a phone used as a permanent display on a charger. The meter redraws the full picture only when a new reading arrives. In between, only small animations run: a battery-bar sweep every 5 s, and the big number's glitch every 20 s. That keeps it at about 3 % of one CPU core on a Galaxy Note 3. Stop it with **Stop live mode** in its notification, or under Settings → Live mode.
+The meter also starts **live mode**: a foreground service that reads the station and keeps the screen on, also while the details screen is open. It reads every 10 s while the phone is on a charger and every 60 s on battery. If a read fails, the last numbers stay on screen; only after three failed reads in a row does the big number show "----" and the status turn to signal lost. Live mode is meant for a phone used as a permanent display on a charger. The meter redraws the full picture only when a new reading arrives. In between, only small animations run: a battery-bar sweep every 5 s, and the big number's glitch every 20 s. That keeps it at about 3 % of one CPU core on a Galaxy Note 3. Stop it with **Stop live mode** in its notification, or under Settings → Live mode.
 
 Permissions: Bluetooth (Android 12+: "Nearby devices"), notifications (Android 13+). On Android 9–11, Location is needed only to scan for the station the first time; later updates connect directly.
 
